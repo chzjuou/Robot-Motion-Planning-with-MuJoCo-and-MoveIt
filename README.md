@@ -1,4 +1,4 @@
-# WRS Parts Assembly with MuJoCo and MoveIt — Type A and Type B
+# WRS Parts Assembly with MuJoCo and MoveIt — Complete Version
 
 This repository provides two complete robotic assembly sequences for the WRS parts assembly tasks using ROS 2 Humble, MoveIt 2, MuJoCo, and two Franka Emika Panda robots.
 
