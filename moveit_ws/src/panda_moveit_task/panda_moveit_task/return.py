@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import time
+import math
 import rclpy
 from rclpy.action import ActionClient
 from rclpy.node import Node
@@ -8,13 +9,15 @@ from geometry_msgs.msg import PointStamped, PoseStamped
 from panda_moveit_planner.srv import PlanToPose
 from std_srvs.srv import Trigger
 from trajectory_msgs.msg import JointTrajectoryPoint
+from sensor_msgs.msg import JointState
+from action_msgs.msg import GoalStatus
 
 class ReturnTask(Node):
     def __init__(self):
         super().__init__("return_task")
         defaults = {
             "arm": "both", "return_first_arm": "panda1", "retreat_distance": 0.05,
-            "gripper_open_width": 0.08, "return_duration": 3.0,
+            "gripper_open_width": 0.08,
             "velocity_scale": 0.35, "acceleration_scale": 0.25,
             "initial_j1": 0.0, "initial_j2": -0.785, "initial_j3": 0.0,
             "initial_j4": -2.356, "initial_j5": 0.0,
@@ -32,6 +35,11 @@ class ReturnTask(Node):
         self.p2_grip = ActionClient(self, GripperCommand, "/mujoco/gripper_command")
         self.p1_traj = ActionClient(self, FollowJointTrajectory, "/panda1_arm_controller/follow_joint_trajectory")
         self.p2_traj = ActionClient(self, FollowJointTrajectory, "/panda_arm_controller/follow_joint_trajectory")
+        self.joint_samples = {}
+        self.create_subscription(JointState, "/mujoco/panda1_joint_states",
+                                 lambda m: self.joint_cb(m, True), 20)
+        self.create_subscription(JointState, "/joint_states",
+                                 lambda m: self.joint_cb(m, False), 20)
         self.p1_center = None
         self.p1_tcp_pose = None
         self.p2_tcp_pose = None
@@ -148,18 +156,58 @@ class ReturnTask(Node):
 
     def q0(self): return [float(self.p(f"initial_j{i}")) for i in range(1,8)]
 
+    def joint_cb(self, msg, panda1):
+        prefix = "panda1_joint" if panda1 else "panda_joint"
+        values = dict(zip(msg.name, msg.position))
+        names = [f"{prefix}{i}" for i in range(1, 8)]
+        if all(n in values and math.isfinite(values[n]) for n in names):
+            self.joint_samples[panda1] = (time.monotonic(), [values[n] for n in names])
+
+    @staticmethod
+    def return_time(current, target, velocity, acceleration):
+        # Nominal Panda joint velocity limits (rad/s); conservative reference
+        # acceleration of 2 rad/s^2. Bridge applies its global speed separately.
+        limits = [2.175]*4 + [2.61]*3
+        if not (0 < velocity <= 1 and 0 < acceleration <= 1):
+            raise ValueError("velocity_scale and acceleration_scale must be in (0, 1]")
+        if not all(math.isfinite(q) for q in current + target):
+            raise ValueError("Non-finite joint position")
+        delta = [abs(b-a) for a,b in zip(current,target)]
+        # Cubic smoothstep: peak velocity = 1.5*d/T, acceleration = 6*d/T^2.
+        return max([0.02] + [max(1.5*d/(v*velocity), math.sqrt(6*d/(2.0*acceleration)))
+                             for d,v in zip(delta,limits)])
+
     def go_q0(self, c, panda1):
+        # Require a fresh joint sample after the retreat has completed.
+        self.joint_samples.pop(panda1, None)
+        deadline = time.monotonic() + 5.0
+        while panda1 not in self.joint_samples:
+            if not rclpy.ok() or time.monotonic() >= deadline:
+                raise RuntimeError("No fresh joint state for return")
+            rclpy.spin_once(self, timeout_sec=0.05)
+        current = self.joint_samples[panda1][1]
+        target = self.q0()
+        t = self.return_time(current, target, float(self.p("velocity_scale")),
+                             float(self.p("acceleration_scale")))
+        if max(abs(a-b) for a,b in zip(current,target)) < 1e-6:
+            return
         g=FollowJointTrajectory.Goal()
         prefix="panda1_joint" if panda1 else "panda_joint"
         g.trajectory.joint_names=[f"{prefix}{i}" for i in range(1,8)]
-        pt=JointTrajectoryPoint(); pt.positions=self.q0()
-        t=max(float(self.p("return_duration")),0.1); pt.time_from_start.sec=int(t)
-        pt.time_from_start.nanosec=int(round((t-int(t))*1e9)); g.trajectory.points=[pt]
+        pt=JointTrajectoryPoint(); pt.positions=target; pt.velocities=[0.0]*7
+        ns=round(t*1e9)
+        pt.time_from_start.sec, pt.time_from_start.nanosec=divmod(ns,10**9)
+        g.trajectory.points=[pt]
+        self.get_logger().info(f"{prefix} return: nominal duration {t:.3f}s (before Bridge global scaling)")
         f=c.send_goal_async(g); rclpy.spin_until_future_complete(self,f); gh=f.result()
         if gh is None or not gh.accepted: raise RuntimeError("Return-to-initial rejected")
         f=gh.get_result_async(); rclpy.spin_until_future_complete(self,f)
+        wrapped=f.result()
+        if wrapped is None or wrapped.status != GoalStatus.STATUS_SUCCEEDED or wrapped.result.error_code != FollowJointTrajectory.Result.SUCCESSFUL:
+            raise RuntimeError("Return-to-initial trajectory failed")
 
     def run(self):
+        self.return_time([0.0]*7, self.q0(), float(self.p("velocity_scale")), float(self.p("acceleration_scale")))
         a = self.arms()
         first = str(self.p("return_first_arm")).strip().lower()
         first = {"1": "panda1", "p1": "panda1", "2": "panda2", "p2": "panda2"}.get(first, first)

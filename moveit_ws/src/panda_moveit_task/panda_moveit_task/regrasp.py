@@ -8,6 +8,7 @@ from rclpy.node import Node
 from rclpy.action import ActionClient
 from control_msgs.action import GripperCommand
 from geometry_msgs.msg import PoseStamped
+from sensor_msgs.msg import JointState
 from std_srvs.srv import Trigger
 from panda_moveit_planner.srv import PlanToPose
 
@@ -25,8 +26,11 @@ class HandoverTask(Node):
             "approach_z": 1.0,
             "approach_distance": 0.05,
             "x_rotation_deg": 0.0,
+            "y_rotation_deg": 0.0,
+            "z_rotation_deg": 0.0,
             "panda1_x_rotation_deg": 0.0,  # legacy fallback
             "receiver_grasp_width": 0.037,
+            "receiver_open_width": 0.08,
             "giver_open_width": 0.08,
             "giver_retreat_height": 0.05,
             "velocity_scale": 0.35,
@@ -39,6 +43,11 @@ class HandoverTask(Node):
             "/tmp/panda_task_initial_orientation.json",
         )
         self.sequence_base_orientation = None
+        self.receiver_widths = {}
+        self.create_subscription(JointState, "/joint_states",
+                                 lambda msg: self._width_cb("panda2", "panda_finger_joint1", msg), 20)
+        self.create_subscription(JointState, "/mujoco/panda1_joint_states",
+                                 lambda msg: self._width_cb("panda1", "panda1_finger_joint1", msg), 20)
         self.p1_tcp_pose = None
         self.p2_tcp_pose = None
         self.create_subscription(PoseStamped, "/mujoco/panda1_tcp_pose",
@@ -59,6 +68,34 @@ class HandoverTask(Node):
         self.p2_grip = ActionClient(
             self, GripperCommand, "/mujoco/gripper_command")
 
+
+    def _width_cb(self, arm, joint, msg):
+        if joint in msg.name:
+            i = msg.name.index(joint)
+            if i < len(msg.position):
+                width = 2.0 * float(msg.position[i])
+                if math.isfinite(width):
+                    self.receiver_widths[arm] = width
+
+    def ensure_receiver_open(self, arm):
+        target = float(self.p("receiver_open_width"))
+        if not math.isfinite(target) or not 0.0 < target <= 0.08:
+            raise RuntimeError("receiver_open_width must be in (0, 0.08] m")
+        self.receiver_widths.pop(arm, None)
+        deadline = time.monotonic() + 5.0
+        while arm not in self.receiver_widths and time.monotonic() < deadline:
+            rclpy.spin_once(self, timeout_sec=0.1)
+        if arm not in self.receiver_widths:
+            raise RuntimeError(f"No joint state for {arm} receiver gripper")
+        actual = self.receiver_widths[arm]
+        if actual >= target - 0.002:
+            self.get_logger().info(f"{arm} receiver already open: {actual:.4f} m")
+            return
+        client = self.p1_grip if arm == "panda1" else self.p2_grip
+        result = self.grip(client, target, f"{arm} receiver initial open")
+        if not result.reached_goal or abs(float(result.position) - target) > 0.002:
+            raise RuntimeError(f"{arm} receiver failed to open: {result.position:.4f} m")
+        self.get_logger().info(f"{arm} receiver opened: {result.position:.4f} m")
 
     def _p1_tcp_cb(self, msg):
         p = msg.pose.position
@@ -117,14 +154,23 @@ class HandoverTask(Node):
         ]
 
     @classmethod
-    def rotate_world_x(cls, base_q, angle_deg):
-        a = math.radians(float(angle_deg))
-        qx = [math.sin(a/2.0), 0.0, 0.0, math.cos(a/2.0)]
-        q = cls.quat_multiply(qx, base_q)
+    def rotate_world_xyz(cls, base_q, x_deg, y_deg, z_deg):
+        # Extrinsic rotations about fixed world axes, in X -> Y -> Z order.
+        x, y, z = (math.radians(float(v))/2.0 for v in (x_deg, y_deg, z_deg))
+        qx = [math.sin(x), 0.0, 0.0, math.cos(x)]
+        qy = [0.0, math.sin(y), 0.0, math.cos(y)]
+        qz = [0.0, 0.0, math.sin(z), math.cos(z)]
+        q = cls.quat_multiply(qz, cls.quat_multiply(qy, cls.quat_multiply(qx, base_q)))
         n = math.sqrt(sum(v*v for v in q))
-        if n <= 1e-12:
+        if not math.isfinite(n) or n <= 1e-12:
             raise RuntimeError("Invalid handover target quaternion")
         return [v/n for v in q]
+
+    def target_orientation(self):
+        return self.rotate_world_xyz(
+            self.sequence_base_orientation,
+            self.p("x_rotation_deg"), self.p("y_rotation_deg"),
+            self.p("z_rotation_deg"))
 
     def load_sequence_reference(self):
         path = self.orientation_reference_file
@@ -152,10 +198,7 @@ class HandoverTask(Node):
 
         # Bridge planner now expects an ABSOLUTE WORLD hand/TCP orientation.
         # Zero degrees means exactly the bridge-start GLOBAL Q0.
-        q = orientation if orientation is not None else self.rotate_world_x(
-            self.sequence_base_orientation,
-            self.p("x_rotation_deg"),
-        )
+        q = orientation if orientation is not None else self.target_orientation()
         req.target.pose.orientation.x = q[0]
         req.target.pose.orientation.y = q[1]
         req.target.pose.orientation.z = q[2]
@@ -238,14 +281,15 @@ class HandoverTask(Node):
         if grasp and not wrapped.result.reached_goal:
             raise RuntimeError(f"{label}: receiver did not attach object (reached_goal=False)")
 
+        return wrapped.result
+
     def queue_p2(self, pos, linear, orientation=None):
         req = PlanToPose.Request()
         req.target.header.frame_id = "world"
         req.target.pose.position.x = float(pos[0])
         req.target.pose.position.y = float(pos[1])
         req.target.pose.position.z = float(pos[2])
-        q = orientation if orientation is not None else self.rotate_world_x(
-            self.sequence_base_orientation, self.p("x_rotation_deg"))
+        q = orientation if orientation is not None else self.target_orientation()
         req.target.pose.orientation.x = q[0]
         req.target.pose.orientation.y = q[1]
         req.target.pose.orientation.z = q[2]
@@ -266,6 +310,7 @@ class HandoverTask(Node):
             raise RuntimeError("arm must be panda1 or panda2")
         self.get_logger().info(f"Regrasp receiving arm: {arm}")
         self.wait_all()
+        self.ensure_receiver_open(arm)
         distance = abs(float(self.p("approach_distance")))
         if distance <= 1e-9:
             self.get_logger().info(
@@ -294,8 +339,7 @@ class HandoverTask(Node):
         # The approach axis is defined in the END-EFFECTOR local frame,
         # then transformed into world coordinates by the exact target quaternion.
         # This keeps translation aligned with the gripper orientation.
-        q = self.rotate_world_x(self.sequence_base_orientation,
-                                self.p("x_rotation_deg"))
+        q = self.target_orientation()
         ax, ay, az = (float(self.p(k)) for k in
                       ("approach_x", "approach_y", "approach_z"))
         norm = math.sqrt(ax*ax + ay*ay + az*az)

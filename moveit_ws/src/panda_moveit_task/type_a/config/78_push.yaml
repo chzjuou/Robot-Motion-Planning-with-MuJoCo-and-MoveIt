@@ -1,0 +1,16 @@
+push_task:
+  ros__parameters:
+    arm: "panda1"
+    target_x: -0.065
+    target_y: -0.04
+    target_z: 0.852
+    target_rx_deg: 45.0
+    target_ry_deg: 0.0
+    target_rz_deg: 0.0
+    push_direction: "+y"
+    push_distance: 0.0481
+    contact_search_max_distance: 0.2
+    gripper_width: 0.005
+    retreat_distance: 0.05
+    velocity_scale: 0.5
+    acceleration_scale: 0.4

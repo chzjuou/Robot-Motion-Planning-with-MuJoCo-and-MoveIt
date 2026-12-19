@@ -1,0 +1,8 @@
+rotate_task:
+  ros__parameters:
+    arm: "panda1"
+    advance_direction: "+z"
+    advance_distance: 0.0195
+    rotate_angle_deg: -90.0
+    velocity_scale: 1.0
+    acceleration_scale: 0.8

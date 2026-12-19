@@ -1,41 +1,96 @@
-# Task 2 — WRS Parts Assembly with MuJoCo and MoveIt
+# WRS Parts Assembly with MuJoCo and MoveIt — Type A and Type B
 
-Task 2 extends the robotic assembly framework developed in Task 1 using ROS 2 Humble, MoveIt 2, and MuJoCo.
+This repository provides two complete robotic assembly sequences for the WRS parts assembly tasks using ROS 2 Humble, MoveIt 2, MuJoCo, and two Franka Emika Panda robots.
 
-## 1. Environment Setup and Workspace Build
+## 1. Assembly Sequences
 
-The software environment, dependency installation, workspace build, and simulation startup procedures are the same as those described in [Task 1](https://github.com/chzjuou/Robot-Motion-Planning-with-MuJoCo-and-MoveIt/tree/Task1).
+Both sequences install the drive pulley first. The difference is the assembly order of the tension pulley and the driven pulley.
 
-Please refer to the Task 1 README for detailed instructions.
+| Assembly sequence | First pulley | Second pulley | Third pulley | Total motion steps |
+|---|---|---|---|---:|
+| Type A (`type_a`) | Drive pulley (駆動プーリ) | Tension pulley (テンションプーリ) | Driven pulley (従動プーリ) | 85 (0–84) |
+| Type B (`type_b`) | Drive pulley (駆動プーリ) | Driven pulley (従動プーリ) | Tension pulley (テンションプーリ) | 81 (0–80) |
 
-After switching to the Task2 branch, rebuild the ROS 2 workspace before running the task.
+The two sequences share the same simulation environment and robot motion primitives, with separate execution scripts and YAML configurations.
 
-## 2. Task 2 Execution
+## 2. Environment Setup and Workspace Build
 
-Follow the same three-terminal startup procedure as Task 1:
-
-- **Terminal 1:** MuJoCo Bridge (`mujoco_moveit_bridge`)
-- **Terminal 2:** MoveIt 2 and RViz (`panda_mujoco_moveit_config`)
-- **Terminal 3:** Task 2 execution
-
-While keeping Terminals 1 and 2 running, execute the Task 2 sequence in Terminal 3:
+For software installation and dependencies, refer to the [Task 1 README](https://github.com/chzjuou/Robot-Motion-Planning-with-MuJoCo-and-MoveIt/tree/Task1). FFmpeg is also required for automatic video recording:
 
 ```bash
-export WS="/path/to/repository/moveit_ws"
-
-source /opt/ros/humble/setup.bash
-source "$WS/install/setup.bash"
-
-bash "$WS/src/panda_moveit_task/run_tasks_all.sh"
+sudo apt install ffmpeg
 ```
 
-Although the execution script has the same filename as in Task 1, its contents have been updated for Task 2.
+Ensure that the mesh files referenced by `mujoco_pj/wrs.xml` are available in the corresponding directory (`mujoco_pj/wrs/` in the current scene configuration).
 
-The Task 2 sequence consists of 28 motion steps, configured through YAML files numbered from 38 to 65.
+After switching to this branch, rebuild the ROS 2 workspace. Run the following from the repository root:
 
-## 3. Robot Motion Primitives
+```bash
+source /opt/ros/humble/setup.bash
+cd moveit_ws
+colcon build --symlink-install
+source install/setup.bash
+```
 
-The framework provides seven robot motion primitives:
+## 3. Running the Simulation
+
+Open three terminals and navigate to the repository root in each terminal before running the corresponding commands. Keep Terminals 1 and 2 running throughout task execution.
+
+### Terminal 1 — MuJoCo Bridge
+
+```bash
+source /opt/ros/humble/setup.bash
+source moveit_ws/install/setup.bash
+
+ros2 launch mujoco_moveit_bridge bridge.launch.py \
+    scene_xml:="$(pwd)/mujoco_pj/wrs.xml" \
+    panda_xml:="$(pwd)/mujoco_pj/panda.xml"
+```
+
+### Terminal 2 — MoveIt 2 and RViz
+
+```bash
+source /opt/ros/humble/setup.bash
+source moveit_ws/install/setup.bash
+
+ros2 launch panda_mujoco_moveit_config moveit_mujoco.launch.py
+```
+
+### Terminal 3 — Assembly Execution
+
+Wait until the MuJoCo bridge and MoveIt 2 are ready, then select **one** of the following sequences.
+
+**Type A — Drive → Tension → Driven**
+
+```bash
+bash moveit_ws/src/panda_moveit_task/type_a/run_tasks_all.sh
+```
+
+**Type B — Drive → Driven → Tension**
+
+```bash
+bash moveit_ws/src/panda_moveit_task/type_b/run_tasks_all.sh
+```
+
+Restart the simulation from its initial state before executing a different complete sequence.
+
+During execution of `run_tasks_all.sh`, press Enter to request a pause after the current motion step finishes. Press Enter again while paused to resume the sequence.
+
+## 4. Individual Tasks and Subtasks
+
+Each sequence also provides `run_task_1.sh`, `run_task_2.sh`, and seven individual subtask scripts (`run_subtask_1.sh` through `run_subtask_7.sh`).
+
+For example, to execute an individual subtask:
+
+```bash
+bash moveit_ws/src/panda_moveit_task/type_a/run_subtask_1.sh
+# or
+bash moveit_ws/src/panda_moveit_task/type_b/run_subtask_1.sh
+```
+
+Individual scripts assume that any required preceding assembly operations have already been completed. Use `run_tasks_all.sh` for the complete assembly sequence.
+
+## 5. Robot Motion Primitives
 
 | Primitive | Description |
 |---|---|
@@ -44,25 +99,36 @@ The framework provides seven robot motion primitives:
 | `screw` | Perform screw manipulation and fastening operations. |
 | `move` | Move the robot to a specified target pose. |
 | `return` | Return the robot to a designated reference pose. |
-| `rotate` | Rotate around the attached component's center axis, detach, and retreat. |
+| `rotate` | Rotate around an attached component's center axis, detach, and retreat. |
 | `push` | Perform contact-aware linear pushing and retreat. |
 
-## 4. Task Configuration
-
-The execution sequence is defined in:
+## 6. Task Configuration
 
 ```text
-moveit_ws/src/panda_moveit_task/run_tasks_all.sh
+moveit_ws/src/panda_moveit_task/
+├── panda_moveit_task/        # Shared motion primitive implementations
+├── type_a/
+│   ├── config/              # Type A motion parameters (YAML)
+│   ├── run_tasks_all.sh
+│   ├── run_task_1.sh
+│   ├── run_task_2.sh
+│   └── run_subtask_1.sh ... run_subtask_7.sh
+└── type_b/
+    ├── config/              # Type B motion parameters (YAML)
+    ├── run_tasks_all.sh
+    ├── run_task_1.sh
+    ├── run_task_2.sh
+    └── run_subtask_1.sh ... run_subtask_7.sh
 ```
 
-Individual motion parameters are stored in:
+Modify the execution scripts to change the motion sequence and the corresponding YAML files to adjust motion parameters.
+
+## 7. Automatic Video Recording
+
+The execution scripts automatically start and stop MuJoCo video recording through the bridge. The recording is saved at:
 
 ```text
-moveit_ws/src/panda_moveit_task/config/
+~/Videos/mujoco_recording.mp4
 ```
 
-The assembly sequence and motion parameters can be modified through the execution script and the corresponding YAML configuration files.
-
----
-
-For installation, workspace compilation, and detailed simulation startup instructions, please refer to the [Task 1 README](https://github.com/chzjuou/Robot-Motion-Planning-with-MuJoCo-and-MoveIt/tree/Task1).
+The video is recorded at 3840 × 2160 (4K) and 30 FPS, using the MuJoCo viewer's camera. Each successful recording replaces the previous video. Rename or copy the video before running another sequence if both recordings are to be retained.

@@ -1,4 +1,8 @@
 import threading
+import queue
+import copy
+import subprocess
+import shutil
 import time
 import json
 import os
@@ -44,6 +48,7 @@ class MujocoMoveItBridge(Node):
         self.declare_parameter("realtime_factor", 1.0)
         self.declare_parameter("gripper_close_ratio", 0.8)
         self.declare_parameter("trajectory_time_scale", 1.0)
+        self.declare_parameter("global_speed_multiplier", 2.0)
         # Maximum body-origin distance from fingertip center for automatic grasp.
         # Increase this slightly if a mesh origin is far from its visible geometry.
         self.declare_parameter("grasp_max_distance", 0.12)
@@ -54,6 +59,9 @@ class MujocoMoveItBridge(Node):
         self.realtime_factor = float(self.get_parameter("realtime_factor").value)
         self.close_ratio = float(self.get_parameter("gripper_close_ratio").value)
         self.trajectory_time_scale = float(self.get_parameter("trajectory_time_scale").value)
+        self.global_speed_multiplier = float(self.get_parameter("global_speed_multiplier").value)
+        if not np.isfinite(self.global_speed_multiplier) or self.global_speed_multiplier <= 0.0:
+            raise ValueError("global_speed_multiplier must be finite and > 0")
         self.grasp_max_distance = float(self.get_parameter("grasp_max_distance").value)
 
         self.model, self.data = self._build_model(scene_xml, panda_xml)
@@ -79,8 +87,16 @@ class MujocoMoveItBridge(Node):
         self.hex_tip_auto_contact_steps = 3
         self.hex_tip_contact_streak = 0
         # Enabled by pick_place only after its complete execution sequence.
+        self.part2_enabled = False
+        self.part2_links = {}
+        self.part2_cycle = 0
+        self.part2_gap = 0.0
         self.part_32_33_auto_attach_enabled = False
         self.part_32_33_attachment = None
+        self.part35_carry_links = {}
+        self.part3_screw_links = {}
+        self.part3_screw_attached = False
+        self.part3_screw_gap = 0.0015
         self.part_32_33_contact_streak = 0
         self.part_32_33_contact_steps = 3
         self.part_32_33_attach_gap = 0.0015  # 1.5 mm mesh-surface tolerance
@@ -100,6 +116,11 @@ class MujocoMoveItBridge(Node):
         self.screw_selected_object = None
         self.screw_start_tip = None
         self.screw_start_qpos = None
+        self.screw_counter_motion = None
+        self.screw_counter_scales = (0.25, 0.20)
+        self.screw_approach_distance = 0.0
+        self.screw_reverse_distance = 0.005
+        self.screw_dual_path = None
 
         # During screw rotation, freeze the gripper of the robot that is NOT
         # holding the screwdriver.  Store both joint state and actuator target
@@ -196,6 +217,12 @@ class MujocoMoveItBridge(Node):
         # Automatically discover every scene object whose body owns a free joint.
         # Panda robot bodies are excluded by name prefix.
         self._discover_pick_objects()
+        self.push_geom_cache = {o["name"]: tuple(self._object_geom_ids(o)) for o in self.pick_objects}
+        self.part2_objects = {o["name"]: o for o in self.pick_objects
+                              if o["name"] in ("part_2_2", "part_2_3", "part_2_4", "part_2_5")}
+        self.part2_geoms = {n: self._object_geom_ids(o) for n, o in self.part2_objects.items()}
+        if len(self.part2_objects) != 4:
+            self.get_logger().warn("Part 2 attach requires four independent freejoint bodies")
         self.part_32 = next((o for o in self.pick_objects if o["name"] == "part_3_2"), None)
         self.part_33 = next((o for o in self.pick_objects if o["name"] == "part_3_3"), None)
         if self.part_32 is None or self.part_33 is None:
@@ -234,6 +261,7 @@ class MujocoMoveItBridge(Node):
         self.q0 = np.array([0.0, -0.785, 0.0, -2.356, 0.0, 1.571, 0.785], dtype=float)
 
         self._initialize_state()
+        self.screwdriver_object = next(o for o in self.pick_objects if o["name"] == "screwdriver")
 
         # Commands
         lo, hi = self.model.actuator_ctrlrange[self.finger_act]
@@ -320,7 +348,7 @@ class MujocoMoveItBridge(Node):
         # Only the FIRST search trajectory may be interrupted by contact.
         self.push_search_interrupted = {"panda1": False, "panda2": False}
         self.push_contact_gap = 0.000  # signed collision-geom surface distance <= 0 mm
-        self.push_contact_check_interval = 5  # simulation cycles between queries
+        self.push_contact_check_interval = 3  # check each simulation cycle to preserve contact order
         self.push_contact_cycle = 0
         self.push_previous_sample = {"panda1": None, "panda2": None}
         # The task supplies the WORLD push axis before enabling the latch.
@@ -359,6 +387,11 @@ class MujocoMoveItBridge(Node):
         )
         self.hex_tip_detach_srv = self.create_service(
             Trigger, "/mujoco/hex_key_tip_detach", self._hex_tip_detach_cb,
+            callback_group=ReentrantCallbackGroup(),
+        )
+        self.screwdriver_geometry_srv = self.create_service(
+            Trigger, "/mujoco/screwdriver_geometry",
+            self._screwdriver_geometry_cb,
             callback_group=ReentrantCallbackGroup(),
         )
         self.screw_start_srv = self.create_service(
@@ -417,6 +450,11 @@ class MujocoMoveItBridge(Node):
             self._p1_plan_to_pose_cb,
             callback_group=ReentrantCallbackGroup()
         )
+        self.p1_precise_endpoint_srv = self.create_service(
+            PlanToPose, "/panda1/plan_to_precise_endpoint",
+            lambda req, resp: self._p1_plan_to_pose_cb(req, resp, precise_endpoint=True),
+            callback_group=ReentrantCallbackGroup(),
+        )
         self.p1_exec_srv = self.create_service(
             Trigger,
             "/panda1/execute_next_plan",
@@ -436,6 +474,11 @@ class MujocoMoveItBridge(Node):
             "/panda2/plan_to_pose",
             self._p2_plan_to_pose_cb,
             callback_group=ReentrantCallbackGroup()
+        )
+        self.p2_precise_endpoint_srv = self.create_service(
+            PlanToPose, "/panda2/plan_to_precise_endpoint",
+            lambda req, resp: self._p2_plan_to_pose_cb(req, resp, precise_endpoint=True),
+            callback_group=ReentrantCallbackGroup(),
         )
         self.p2_exec_srv = self.create_service(
             Trigger,
@@ -503,6 +546,19 @@ class MujocoMoveItBridge(Node):
             self.viewer.cam.azimuth = 90
             self.viewer.cam.elevation = -30
 
+        self._record_guard = threading.Lock()
+        self._record_session = None
+        self._record_path = Path.home() / "Videos" / "mujoco_recording.mp4"
+        self._record_fps = 30
+        self._record_width = 3840
+        self._record_height = 2160
+        self._record_msaa = 2
+        # Private model: recording settings never modify the live viewer/model.
+        self._record_model = copy.copy(self.model)
+        self._record_service = self.create_service(
+            SetBool, "/mujoco/record_video", self._record_video_cb,
+            callback_group=ReentrantCallbackGroup(),
+        )
         self.sim_thread = threading.Thread(target=self._simulation_loop, daemon=True)
         self.sim_thread.start()
 
@@ -520,7 +576,7 @@ class MujocoMoveItBridge(Node):
             "<-> panda2_joint1..7 + panda2_finger_joint1"
         )
         self.get_logger().info(
-            f"Kinematic MoveIt trajectory following enabled, time scale={self.trajectory_time_scale:.2f}"
+            f"Kinematic MoveIt trajectory following enabled, time scale={self.trajectory_time_scale:.2f}, global speed={self.global_speed_multiplier:.2f}x"
         )
         self.get_logger().info(
             f"Automatic nearest-object grasp enabled, max distance={self.grasp_max_distance:.3f} m"
@@ -713,6 +769,9 @@ class MujocoMoveItBridge(Node):
             while cur > 0:
                 if cur == root:
                     ids.append(gid)
+                    break
+                # A nested freejoint belongs to its own movable object.
+                if any(int(o["body"]) == cur for o in self.pick_objects):
                     break
                 cur = int(self.model.body_parentid[cur])
         return ids
@@ -932,13 +991,14 @@ class MujocoMoveItBridge(Node):
 
         candidates = []
         for obj in self.pick_objects:
+            if (self._is_attachment_child(obj) and obj["name"] not in self.part2_links) or any(o is obj for o in self.push_object.values()):
+                continue
             for gid in self._object_geom_ids(obj):
                 oc, oR, oe = self._geom_world_obb(gid)
                 if self._obb_overlap(gc, gR, ge, oc, oR, oe):
                     candidates.append(
                         (float(np.linalg.norm(oc - gc)), obj)
                     )
-                    break
         if not candidates:
             return None, float("inf")
         candidates.sort(key=lambda item: (item[0], item[1]["name"]))
@@ -970,8 +1030,16 @@ class MujocoMoveItBridge(Node):
                 return arm
         return None
 
+    def _is_attachment_child(self, obj):
+        name = obj["name"]
+        return (name in self.part35_carry_links or name in self.part3_screw_links or name in self.part2_links or name in self.hex_tip_attachments or
+                (self.part_32_33_attachment is not None and
+                 name == self.part_32_33_attachment["child"]))
+
     def _enable_part_32_33_attach_cb(self, request, response):
         with self.lock:
+            self.part2_enabled = not any(self.push_active.values())
+            self.part2_cycle = 0
             self.part_32_33_auto_attach_enabled = True
             self.part_32_33_contact_streak = 0
             self.part_32_33_last_report = 0.0
@@ -980,6 +1048,71 @@ class MujocoMoveItBridge(Node):
             response.message = ("part_3_2/part_3_3 already attached" if self.part_32_33_attachment
                                 else "part_3_2/part_3_3 contact attachment enabled")
         return response
+
+    def _auto_part2_attach(self):
+        if (self.screw_active and self.screw_selected_object is not None
+                and self.screw_selected_object["name"] == "part_2_2"):
+            return
+        if not self.part2_enabled or len(self.part2_objects) != 4:
+            return
+        if len(self.part2_links) == 3:
+            return
+        self.part2_cycle += 1
+        if self.part2_cycle % 5:
+            return
+        parent = self.part2_objects["part_2_2"]
+        for name, child in self.part2_objects.items():
+            if child is parent or name in self.part2_links:
+                continue
+            if self._object_owner(child) or self._is_attachment_child(child):
+                continue
+            if self._is_attachment_child(parent) or any(o is parent for o in self.push_object.values()):
+                continue
+            touching = False
+            for a in self.part2_geoms[parent["name"]]:
+                for b in self.part2_geoms[name]:
+                    if np.linalg.norm(self.data.geom_xpos[a] - self.data.geom_xpos[b]) > self.model.geom_rbound[a] + self.model.geom_rbound[b] + self.part2_gap:
+                        continue
+                    try:
+                        gap = mujoco.mj_geomDistance(self.model, self.data, int(a), int(b), 0.01, np.zeros(6))
+                    except Exception as exc:
+                        self.get_logger().error(f"Part 2 distance query failed: {exc}")
+                        return
+                    if gap <= self.part2_gap:
+                        touching = True
+                        break
+                if touching:
+                    break
+            if touching:
+                R = self.data.xmat[parent["body"]].reshape(3, 3).copy()
+                self.part2_links[name] = (R.T @ (self.data.xpos[child["body"]] - self.data.xpos[parent["body"]]), R.T @ self.data.xmat[child["body"]].reshape(3, 3))
+                self.get_logger().info(f"PART2 ATTACH: {name} -> part_2_2")
+
+    def _detach_part2_for_push(self, reason="PUSH"):
+        self.part2_enabled = False
+        self.part2_cycle = 0
+        mujoco.mj_forward(self.model, self.data)
+        for name in list(self.part2_links):
+            child = self.part2_objects[name]
+            q, v = child["qpos"], child["qvel"]
+            child["last_pos"] = self.data.qpos[q:q+3].copy()
+            child["quat"] = self.data.qpos[q+3:q+7].copy()
+            self.data.qvel[v:v+6] = 0.0
+            # Preserve an existing direct grasp without a pose jump when the
+            # child switches from assembly-driven to hand-driven motion.
+            owner = self._object_owner(child)
+            if owner is not None:
+                hand, _, _ = self._grasp_hand_spec(owner)
+                hand_R = self.data.xmat[hand].reshape(3, 3)
+                grasp = self.arm_grasps[owner]
+                pos = self.data.xpos[child["body"]].copy()
+                R = self.data.xmat[child["body"]].reshape(3, 3)
+                grasp["rel_pos"] = hand_R.T @ (pos - self.data.xpos[hand])
+                grasp["rel_R"] = hand_R.T @ R
+                grasp["offset"] = pos - self._finger_center_for_robot(owner)
+            self.get_logger().info(f"PART2 DETACH FOR {reason}: {name}; owner={owner}")
+        self.part2_links.clear()
+        self._sync_legacy_grasp_state()
 
     def _part_32_33_surface_distance(self):
         """Minimum signed surface distance, even with contact masks disabled.
@@ -1013,6 +1146,10 @@ class MujocoMoveItBridge(Node):
         # Allow attachment when either part is held. If BOTH are held by
         # independent arms, defer until one releases to avoid conflicting
         # kinematic drivers (two arms cannot both dictate a rigid assembly).
+        if any(o is self.part_32 or o is self.part_33 for o in self.push_object.values()):
+            return  # never add a second object during ordinary push
+        if self._is_attachment_child(self.part_32) or self._is_attachment_child(self.part_33):
+            return
         owner32 = self._object_owner(self.part_32)
         owner33 = self._object_owner(self.part_33)
         if owner32 and owner33:
@@ -1119,6 +1256,8 @@ class MujocoMoveItBridge(Node):
                     response.success = False
                     response.message = f"{arm} already owns an object; release it before push"
                     return response
+                # Detach before the continuous contact-search motion begins.
+                self._detach_part2_for_push()
                 self.push_active[arm] = True
                 self.push_object[arm] = None
                 self.push_search_interrupted[arm] = False
@@ -1177,7 +1316,7 @@ class MujocoMoveItBridge(Node):
             self.data.geom_xpos[pad] = saved
 
     def _auto_push_contact(self):
-        """Every 5 cycles, find first contact by swept-pose binary search."""
+        """Check each cycle; rank simultaneous candidates by earliest contact."""
         if not any(self.push_active[a] and self.push_object[a] is None
                    for a in ("panda1", "panda2")):
             return
@@ -1199,21 +1338,18 @@ class MujocoMoveItBridge(Node):
                 continue
             displacement = current["hand_pos"] - previous["hand_pos"]
             advance = float(np.dot(displacement, direction))
-            if advance < -1e-6:
+            if advance <= 1e-9:
                 continue  # never attach during a reverse movement
-            front = max(self._push_pad_front_projection(p, direction) for p in pads)
             best = None
             for obj in self.pick_objects:
                 if self._object_owner(obj) is not None:
                     continue
-                if obj["name"] in self.hex_tip_attachments:
+                if self._is_attachment_child(obj):
                     continue
-                if (self.part_32_33_attachment is not None and
-                        obj["name"] == self.part_32_33_attachment["child"]):
-                    continue
-                for g in self._object_geom_ids(obj):
+                for g in self.push_geom_cache[obj["name"]]:
                     g = int(g)
                     for pad in pads:
+                        front = self._push_pad_front_projection(pad, direction)
                         now_center = current["pads"][pad]
                         old_center = previous["pads"][pad]
                         sphere_gap = (float(np.linalg.norm(now_center - self.data.geom_xpos[g]))
@@ -1247,23 +1383,14 @@ class MujocoMoveItBridge(Node):
                             self.get_logger().error(f"Push swept contact query failed: {exc}")
                             continue
                         # Earliest contact along the motion, not deepest penetration.
-                        key = (first_fraction, obj["name"], pad, g)
+                        key = (first_fraction, start_gap, obj["name"], pad, g)
                         if best is None or key < best[0]:
                             best = (key, obj, end_gap)
             if best is None:
                 continue
-            (fraction, _, pad, g), obj, end_gap = best
-            # Compensate for the distance traveled AFTER first contact but
-            # BEFORE the current fifth-cycle detection. Without this correction
-            # the object would move too little and finish at a variable pose.
-            contact_hand_pos = (previous["hand_pos"] + fraction * displacement)
-            overshoot = max(0.0, float(np.dot(
-                current["hand_pos"] - contact_hand_pos, direction)))
-            correction = overshoot * direction
-            qpos = int(obj["qpos"])
-            self.data.qpos[qpos:qpos + 3] += correction
-            obj["last_pos"] = self.data.qpos[qpos:qpos + 3].copy()
-            mujoco.mj_forward(self.model, self.data)
+            (fraction, _, _, pad, g), obj, end_gap = best
+            # Interpolation is only for ranking, never for moving the object
+            # or changing the detected TCP used by push_distance.
             hand_pos = self.data.xpos[hand_id].copy()
             hand_R = self.data.xmat[hand_id].reshape(3, 3).copy()
             obj_pos = self.data.xpos[obj["body"]].copy()
@@ -1276,16 +1403,11 @@ class MujocoMoveItBridge(Node):
             }
             self._sync_legacy_grasp_state()
             self.push_object[arm] = obj
-            # Recover the true TCP position at first contact, not at the
-            # delayed fifth-cycle detection. The TCP offset rotates with hand.
-            tcp_now = self._gripper_tcp_center(hand_id, left, right)
-            self.push_first_contact_tcp[arm] = (
-                tcp_now - (current["hand_pos"] - contact_hand_pos)
-            ).copy()
+            self.push_first_contact_tcp[arm] = self._gripper_tcp_center(hand_id, left, right).copy()
             self.get_logger().info(
-                f"PUSH SWEPT CONTACT: {arm} -> {obj['name']}, "
-                f"first_fraction={fraction:.5f}, compensation={overshoot*1000:.3f} mm, "
-                f"end_surface_gap={end_gap:.6f} m, geom_pair=({pad}, {g})")
+                f"PUSH CONTACT LATCH: {arm} -> {obj['name']}, "
+                f"first_fraction={fraction:.5f}, surface_gap={end_gap:.6f} m, "
+                f"geom_pair=({pad}, {g}); single object locked")
 
     def _update_pick_objects(self):
         """Update each independently held object from its own hand pose."""
@@ -1303,6 +1425,10 @@ class MujocoMoveItBridge(Node):
             if (self.part_32_33_attachment is not None and
                     obj["name"] == self.part_32_33_attachment["child"]):
                 continue  # child driven by its rigidly attached parent below
+            if obj["name"] in self.part35_carry_links or obj["name"] in self.part3_screw_links:
+                continue
+            if obj["name"] in self.part2_links:
+                continue  # driven below by part_2_2
             if obj["name"] in self.hex_tip_attachments:
                 continue  # driven below by the hex_key pose
             qpos, qvel = obj["qpos"], obj["qvel"]
@@ -1319,6 +1445,32 @@ class MujocoMoveItBridge(Node):
                 if obj["quat"] is not None:
                     self.data.qpos[qpos + 3:qpos + 7] = obj["quat"]
             self.data.qvel[qvel:qvel + 6] = 0.0
+
+        if self.part35_carry_links:
+            mujoco.mj_forward(self.model, self.data)
+            for child, parent, rel_pos, rel_R in self.part35_carry_links.values():
+                R = self.data.xmat[parent["body"]].reshape(3, 3)
+                pos = self.data.xpos[parent["body"]] + R @ rel_pos
+                quat = self._mat_to_mj_quat(R @ rel_R)
+                q, v = child["qpos"], child["qvel"]
+                self.data.qpos[q:q+3] = pos
+                self.data.qpos[q+3:q+7] = quat
+                self.data.qvel[v:v+6] = 0.0
+                child["last_pos"] = pos.copy()
+                child["quat"] = quat.copy()
+
+        if self.part3_screw_links:
+            mujoco.mj_forward(self.model, self.data)
+            for child, parent, rel_pos, rel_R in self.part3_screw_links.values():
+                R = self.data.xmat[parent["body"]].reshape(3, 3)
+                pos = self.data.xpos[parent["body"]] + R @ rel_pos
+                quat = self._mat_to_mj_quat(R @ rel_R)
+                q, v = child["qpos"], child["qvel"]
+                self.data.qpos[q:q+3] = pos
+                self.data.qpos[q+3:q+7] = quat
+                self.data.qvel[v:v+6] = 0.0
+                child["last_pos"] = pos.copy()
+                child["quat"] = quat.copy()
 
         if self.part_32_33_attachment is not None:
             mujoco.mj_forward(self.model, self.data)
@@ -1354,6 +1506,21 @@ class MujocoMoveItBridge(Node):
                 obj["last_pos"] = pos.copy()
                 obj["quat"] = quat.copy()
 
+        if self.part2_links:
+            mujoco.mj_forward(self.model, self.data)
+            parent = self.part2_objects["part_2_2"]
+            R = self.data.xmat[parent["body"]].reshape(3, 3)
+            for name, (rel_pos, rel_R) in self.part2_links.items():
+                child = self.part2_objects[name]
+                q, v = child["qpos"], child["qvel"]
+                pos = self.data.xpos[parent["body"]] + R @ rel_pos
+                quat = self._mat_to_mj_quat(R @ rel_R)
+                self.data.qpos[q:q+3] = pos
+                self.data.qpos[q+3:q+7] = quat
+                self.data.qvel[v:v+6] = 0.0
+                child["last_pos"] = pos.copy()
+                child["quat"] = quat.copy()
+
     def _screw_config_cb(self, msg):
         """
         Message format:
@@ -1385,6 +1552,10 @@ class MujocoMoveItBridge(Node):
             self.screw_shaft_speed = float(msg.data[3])
             self.screw_down_distance = abs(float(msg.data[4]))
             self.screw_target_tip = target_tip.copy()
+            scales = tuple(float(v) for v in msg.data[8:10]) if len(msg.data) >= 10 else (0.25, 0.20)
+            self.screw_counter_scales = scales
+            self.screw_approach_distance = float(msg.data[10]) if len(msg.data) >= 12 else self.screw_down_distance
+            self.screw_reverse_distance = float(msg.data[11]) if len(msg.data) >= 12 else self.screw_down_distance
 
         self.get_logger().info(
             "Screw config: "
@@ -1404,7 +1575,7 @@ class MujocoMoveItBridge(Node):
         tip = np.asarray(self.data.site_xpos[self.hex_key_tip_site], dtype=float)
         best = None
         for gid, obj in self.hex_candidate_by_geom.items():
-            if self._object_owner(obj) is not None:
+            if self._object_owner(obj) is not None or self._is_attachment_child(obj):
                 continue
             center = self.data.geom_xpos[gid]
             center_distance = float(np.linalg.norm(center - tip))
@@ -1421,7 +1592,8 @@ class MujocoMoveItBridge(Node):
 
     def _attach_hex_target(self, target, distance):
         """Store the first attachment only; called under the simulation lock."""
-        if self.hex_tip_attachments or self.hex_tip_ever_attached:
+        if (self.hex_tip_attachments or self.hex_tip_ever_attached or
+                self._object_owner(target) is not None or self._is_attachment_child(target)):
             return False
         parent_R = self.data.xmat[self.hex_key_body].reshape(3, 3).copy()
         parent_pos = self.data.xpos[self.hex_key_body].copy()
@@ -1488,6 +1660,37 @@ class MujocoMoveItBridge(Node):
                                 else "Already attached")
             return response
 
+    def _screwdriver_geometry_cb(self, request, response):
+        """Read current screwdriver geometry from the already loaded model."""
+        with self.lock:
+            body = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "screwdriver")
+            site = self.screwdriver_tip_site
+            if body < 0 or site < 0:
+                response.success = False
+                response.message = "Screwdriver body or tip site missing"
+                return response
+            mujoco.mj_forward(self.model, self.data)
+            pos = self.data.xpos[body].copy()
+            rotation = self.data.xmat[body].reshape(3, 3)
+            w, x, y, z = self.data.xquat[body]
+            tip_local = rotation.T @ (self.data.site_xpos[site] - pos)
+            owner = self._object_owner(self.screwdriver_object)
+            tip_tcp_local = None
+            if owner is not None:
+                hand, left, right = self._grasp_hand_spec(owner)
+                hand_R = self.data.xmat[hand].reshape(3, 3)
+                tcp = self._gripper_tcp_center(hand, left, right)
+                tip_tcp_local = (hand_R.T @ (self.data.site_xpos[site] - tcp)).tolist()
+            response.success = True
+            response.message = json.dumps({
+                "position": pos.tolist(),
+                "quaternion_xyzw": [float(x), float(y), float(z), float(w)],
+                "tip_local": tip_local.tolist(),
+                "owner": owner,
+                "tip_tcp_local": tip_tcp_local,
+            })
+            return response
+
     def _hex_key_attached_axis_cb(self, request, response):
         """Return the attached object's current WORLD center-of-mass XY.
 
@@ -1541,6 +1744,36 @@ class MujocoMoveItBridge(Node):
             return response
 
     def _screw_start_cb(self, request, response):
+        result = self._prepare_screw_start(request, response)
+        if not result.success:
+            return result
+        with self.lock:
+            motion = self.screw_counter_motion
+        if motion is None:
+            return result
+        # Wait outside the simulation lock; the simulation thread drives the path.
+        deadline = time.monotonic() + motion[3] + 5.0
+        while self.running and rclpy.ok():
+            with self.lock:
+                if self.screw_counter_motion is not motion or not self.screw_active:
+                    result.success = False
+                    result.message = "Dual screw interrupted"
+                    return result
+                if motion[4].is_set():
+                    result.message = "DUAL_COUNTER_DONE: both arms complete"
+                    return result
+            if time.monotonic() > deadline:
+                self._screw_stop_cb(request, Trigger.Response())
+                result.success = False
+                result.message = "Dual screw timed out"
+                return result
+            time.sleep(0.01)
+        self._screw_stop_cb(request, Trigger.Response())
+        result.success = False
+        result.message = "Dual screw shutdown"
+        return result
+
+    def _prepare_screw_start(self, request, response):
         with self.lock:
             if (
                 not self.grasped
@@ -1605,9 +1838,10 @@ class MujocoMoveItBridge(Node):
             # been placed at the deterministic command-consistent hold pose.
             mujoco.mj_forward(self.model, self.data)
 
+            # part_2_3 must not compete with part_2_2 for screw selection.
             candidates = [
                 obj for obj in self.pick_objects
-                if obj["name"] != "screwdriver"
+                if obj["name"] not in ("screwdriver", "part_2_3")
             ]
             if not candidates:
                 response.success = False
@@ -1693,6 +1927,86 @@ class MujocoMoveItBridge(Node):
                 self.model, mujoco.mjtObj.mjOBJ_GEOM, selected_gid
             )
 
+            if selected["name"] in self.part35_carry_links or selected["name"] in self.part3_screw_links:
+                response.success = False
+                response.message = "Screw target already rigidly attached by Part3 screw"
+                return response
+            self.screw_counter_motion = None
+            self.screw_dual_path = None
+            other = "panda1" if self.grasp_robot == "panda2" else "panda2"
+            grasp = self.arm_grasps[other]
+            if selected["name"] == "part_2_2" and grasp is not None and grasp["object"]["name"] == "part_2_7":
+                if self._is_attachment_child(grasp["object"]):
+                    response.success = False
+                    response.message = "Counter screw: part_2_7 must be independently held"
+                    return response
+                if (self._object_owner(selected) is not None or
+                        self._is_attachment_child(selected)):
+                    response.success = False
+                    response.message = f"Counter screw: {selected['name']} already has a motion driver"
+                    return response
+                if self.trajectory_active or self.p1_trajectory_active or self.direct_joint_motion is not None or any(self.push_active.values()):
+                    response.success = False
+                    response.message = "Counter screw requires both arms initially stopped"
+                    return response
+                hand, left, right = self._grasp_hand_spec(other)
+                start = self._gripper_tcp_center(hand, left, right).copy()
+                R = self.data.xmat[hand].reshape(3, 3).copy()
+                adr = self.p1_arm_qadr if other == "panda1" else self.arm_qadr
+                solve = self._p1_solve_ik if other == "panda1" else self._p2_solve_ik
+                path = [self.data.qpos[adr].copy()]
+                reverse = self.screw_reverse_distance
+                advance = self.screw_down_distance
+                if not all(np.isfinite(x) and x >= 0 for x in (reverse, advance)):
+                    response.success = False
+                    response.message = "Invalid dual screw distances"
+                    return response
+                n = max(1, int(np.ceil(reverse / 0.001)))
+                try:
+                    for k in range(1, n + 1):
+                        target = start - self.screw_direction * reverse * k / n
+                        path.append(solve(target, R, path[-1], pos_tol=0.00001, rot_tol=0.0001))
+                except Exception as exc:
+                    response.success = False
+                    response.message = f"Counter screw IK failed: {exc}"
+                    return response
+                v, a = self.screw_counter_scales
+                if not all(np.isfinite(x) and 0.0 <= x <= 1.0 for x in (v, a)):
+                    response.success = False
+                    response.message = "Invalid counter screw velocity/acceleration scale"
+                    return response
+                nominal = 2.5 if other == "panda1" else 1.5
+                duration = nominal * max(1.0 / (v or 1.0), 1.0 / np.sqrt(a or 1.0)) / self.global_speed_multiplier
+                owner = self.grasp_robot
+                h, l, r = self._grasp_hand_spec(owner)
+                origin = self._gripper_tcp_center(h, l, r).copy()
+                rotation = self.data.xmat[h].reshape(3, 3).copy()
+                owner_adr = self.p1_arm_qadr if owner == "panda1" else self.arm_qadr
+                owner_solve = self._p1_solve_ik if owner == "panda1" else self._p2_solve_ik
+                owner_path = [self.data.qpos[owner_adr].copy()]
+                steps = max(1, int(np.ceil(advance / 0.001)))
+                try:
+                    for k in range(1, steps + 1):
+                        target = origin + self.screw_direction * advance * k / steps
+                        owner_path.append(owner_solve(target, rotation, owner_path[-1]))
+                except Exception as exc:
+                    response.success = False
+                    response.message = f"Dual screw owner IK failed: {exc}"
+                    return response
+                self.screw_dual_path = (owner, owner_path, advance)
+                duration = max(duration, (2.5 if owner == "panda1" else 1.5) * max(1.0 / (v or 1.0), 1.0 / np.sqrt(a or 1.0)) / self.global_speed_multiplier)
+                if max(reverse, advance) <= 1e-12:
+                    duration = 0.0
+                self.screw_counter_motion = (other, path, time.monotonic(), duration, threading.Event())
+                self.get_logger().info(f"COUNTER SCREW: {other} holds part_2_7; {selected['name']} advances {advance:.4f} m; reverse={reverse:.4f} m")
+
+            # Detach only after successful selection and any dual-arm IK planning,
+            # but before capturing the screw start pose or starting the motor.
+            # Part2 links are children of part_2_2, so clear all of those links.
+            if selected["name"] == "part_2_2":
+                self._detach_part2_for_push(reason="SCREW")
+                self.get_logger().info("PART2 SCREW: part_2_2 detached; auto attach disabled")
+
             self.screw_selected_object = selected
 
             # Selection uses YAML target_tip, but synchronized DOWN motion still
@@ -1710,6 +2024,9 @@ class MujocoMoveItBridge(Node):
             # delayed release left from the previous screw.
             self.screw_hold_release_steps = 0
             self.screw_active = True
+            if self.screw_counter_motion is not None:
+                arm, path, _, duration, done = self.screw_counter_motion
+                self.screw_counter_motion = (arm, path, time.monotonic(), duration, done)
             self.data.ctrl[self.screwdriver_motor] = self.screw_shaft_speed
 
             self.get_logger().info(
@@ -1730,6 +2047,58 @@ class MujocoMoveItBridge(Node):
             )
             return response
 
+    def _attach_part3_after_screw(self):
+        """Latch all three parts at their current poses, only at screw stop."""
+        if self.part3_screw_attached:
+            return
+        names = ("part_0_3_9", "part_3_2", "part_3_3")
+        objects = {o["name"]: o for o in self.pick_objects}
+        if any(n not in objects for n in names):
+            self.get_logger().warn("PART3 SCREW ATTACH skipped: missing freejoint body")
+            return
+        mujoco.mj_forward(self.model, self.data)
+        for i, a in enumerate(names):
+            for b in names[i+1:]:
+                touching = any(
+                    mujoco.mj_geomDistance(self.model, self.data, int(g), int(h),
+                                           self.part3_screw_gap + 0.01, np.zeros(6))
+                    <= self.part3_screw_gap
+                    for g in self.push_geom_cache[a] for h in self.push_geom_cache[b])
+                if not touching:
+                    self.get_logger().info(f"PART3 SCREW ATTACH skipped: {a}/{b} not touching")
+                    return
+        # Preserve the existing 3_2/3_3 assembly, including its current parent.
+        roots = list(names)
+        rel = self.part_32_33_attachment
+        if rel and rel["child"] in roots:
+            roots.remove(rel["child"])
+            if rel["parent"] not in roots:
+                roots.append(rel["parent"])
+        members = set(names) | set(roots)
+        if rel and rel["parent"] in members:
+            members.add(rel["child"])
+        held = [n for n in members if self._object_owner(objects[n]) is not None]
+        if len(held) > 1 or any(o is objects[n] for o in self.push_object.values() for n in members):
+            self.get_logger().warn("PART3 SCREW ATTACH skipped: conflicting motion drivers")
+            return
+        if any(self._is_attachment_child(objects[n]) for n in roots):
+            self.get_logger().warn("PART3 SCREW ATTACH skipped: existing external attachment")
+            return
+        if held and held[0] not in roots:
+            return
+        parent = objects[held[0] if held else (rel["parent"] if rel and rel["parent"] in roots else "part_3_2")]
+        R = self.data.xmat[parent["body"]].reshape(3, 3).copy()
+        pos = self.data.xpos[parent["body"]].copy()
+        for n in roots:
+            child = objects[n]
+            if child is parent:
+                continue
+            self.part3_screw_links[n] = (child, parent,
+                R.T @ (self.data.xpos[child["body"]] - pos),
+                R.T @ self.data.xmat[child["body"]].reshape(3, 3))
+        self.part3_screw_attached = True
+        self.get_logger().info(f"PART3 SCREW ATTACH: {names} rigidly joined; parent={parent['name']}")
+
     def _screw_stop_cb(self, request, response):
         with self.lock:
             name = (
@@ -1742,7 +2111,20 @@ class MujocoMoveItBridge(Node):
                 obj["last_pos"] = self.data.qpos[qpos:qpos + 3].copy()
                 obj["quat"] = self.data.qpos[qpos + 3:qpos + 7].copy()
 
+            if self.screw_active and name == "part_0_3_9" and self.screw_start_qpos is not None:
+                progress = float(np.dot(self.data.qpos[qpos:qpos+3] - self.screw_start_qpos[:3], self.screw_direction))
+                tolerance = min(0.001, 0.2 * self.screw_down_distance)
+                if progress >= self.screw_down_distance - tolerance:
+                    try:
+                        self._attach_part3_after_screw()
+                    except Exception as exc:
+                        self.get_logger().error(f"PART3 SCREW ATTACH failed: {exc}")
+                else:
+                    self.get_logger().warn("PART3 SCREW ATTACH skipped: screw advance incomplete")
+
             self.screw_active = False
+            self.screw_counter_motion = None
+            self.screw_dual_path = None
             self.data.ctrl[self.screwdriver_motor] = 0.0
             self.screw_selected_object = None
             self.screw_start_tip = None
@@ -1800,7 +2182,47 @@ class MujocoMoveItBridge(Node):
         qvel = int(obj["qvel"])
 
         pose = self.screw_start_qpos.copy()
-        pose[:3] += self.screw_direction * progress
+        if self.screw_counter_motion is None:
+            pose[:3] += self.screw_direction * progress
+        else:
+            arm, path, started, duration, done = self.screw_counter_motion
+            fraction = float(np.clip((time.monotonic() - started) / max(duration, 1e-12), 0.0, 1.0))
+            u = (len(path) - 1) * (3.0 * fraction**2 - 2.0 * fraction**3)
+            i = min(int(u), len(path) - 2)
+            q = path[i] + (u - i) * (path[i + 1] - path[i])
+            if arm == "panda1":
+                self.p1_q_command = q.copy()
+                self.p1_v_command[:] = 0.0
+                self.data.qpos[self.p1_arm_qadr] = q
+                self.data.qvel[self.p1_arm_vadr] = 0.0
+            else:
+                self.q_command = q.copy()
+                self.v_command[:] = 0.0
+                self.data.qpos[self.arm_qadr] = q
+                self.data.qvel[self.arm_vadr] = 0.0
+            if self.screw_dual_path is not None:
+                owner, owner_path, advance = self.screw_dual_path
+                u_owner = (len(owner_path) - 1) * (3.0 * fraction**2 - 2.0 * fraction**3)
+                j = min(int(u_owner), len(owner_path) - 2)
+                oq = owner_path[j] + (u_owner - j) * (owner_path[j + 1] - owner_path[j])
+                if owner == "panda1":
+                    self.p1_q_command = oq.copy()
+                    self.p1_v_command[:] = 0.0
+                    self.data.qpos[self.p1_arm_qadr] = oq
+                    self.data.qvel[self.p1_arm_vadr] = 0.0
+                else:
+                    self.q_command = oq.copy()
+                    self.v_command[:] = 0.0
+                    self.data.qpos[self.arm_qadr] = oq
+                    self.data.qvel[self.arm_vadr] = 0.0
+            # Refresh the held part in the same frame as its arm moves.
+            self._update_pick_objects()
+            if self.screw_dual_path is not None:
+                mujoco.mj_forward(self.model, self.data)
+                actual = float(np.dot(self.data.site_xpos[self.screwdriver_tip_site] - self.screw_start_tip, self.screw_direction))
+                pose[:3] += self.screw_direction * np.clip(actual, 0.0, advance)
+            if fraction >= 1.0:
+                done.set()
         self.data.qpos[qpos:qpos + 7] = pose
         self.data.qvel[qvel:qvel + 6] = 0.0
         obj["last_pos"] = pose[:3].copy()
@@ -1852,6 +2274,7 @@ class MujocoMoveItBridge(Node):
             command[:] = current
             velocity[:] = 0.0
             self.direct_joint_last_seq = int(seq)
+            duration = duration / self.global_speed_multiplier
             self.direct_joint_motion = dict(
                 seq=int(seq), arm=arm, joint=joint, start=current,
                 target=target, duration=float(duration), started=time.monotonic()
@@ -1880,7 +2303,172 @@ class MujocoMoveItBridge(Node):
             self.direct_joint_motion = None
             self._direct_joint_status(motion["seq"], 1)
 
+    def _record_video_cb(self, request, response):
+        # Service waits for startup/finalization, never holding the physics lock.
+        with self._record_guard:
+            try:
+                if request.data:
+                    self._record_stop()
+                    if not shutil.which("ffmpeg"):
+                        raise RuntimeError("Install ffmpeg: sudo apt install ffmpeg")
+                    session = {
+                        "frames": queue.Queue(maxsize=1), "stop": threading.Event(),
+                        "ready": threading.Event(), "error": None, "next": 0.0,
+                        "start": None, "end": None,
+                    }
+                    session["thread"] = threading.Thread(
+                        target=self._record_worker, args=(session,), daemon=True)
+                    self._record_session = session
+                    session["thread"].start()
+                    if not session["ready"].wait(20.0):
+                        session["stop"].set()
+                        raise RuntimeError("Recording startup timed out")
+                    if session["error"]:
+                        raise RuntimeError(session["error"])
+                    response.message = f"Recording started: {self._record_path}"
+                else:
+                    self._record_stop()
+                    response.message = f"Recording saved: {self._record_path}"
+                response.success = True
+                self.get_logger().info(response.message)
+            except Exception as exc:
+                response.success = False
+                response.message = str(exc)
+                self.get_logger().error(f"Video recording: {exc}")
+        return response
+
+    def _record_stop(self):
+        session = self._record_session
+        if session is None:
+            return
+        session["end"] = time.monotonic()
+        session["stop"].set()
+        session["thread"].join(timeout=20.0)
+        if session["thread"].is_alive():
+            raise RuntimeError("Recording finalization timed out")
+        self._record_session = None
+        if session["error"]:
+            raise RuntimeError(session["error"])
+
+    def _record_tick(self):
+        # Called under physics lock: only copy small state arrays and camera.
+        session = self._record_session
+        if session is None or session["stop"].is_set() or not session["ready"].is_set():
+            return
+        now = time.monotonic()
+        if now < session["next"]:
+            return
+        session["next"] = now + 1.0 / self._record_fps
+        camera = None
+        if self.viewer is not None and self.viewer.is_running():
+            with self.viewer.lock():
+                cam = self.viewer.cam
+                camera = (cam.type, cam.fixedcamid, cam.trackbodyid,
+                          cam.lookat.copy(), cam.distance, cam.azimuth,
+                          cam.elevation, getattr(cam, "orthographic", None))
+        snapshot = (now, self.data.qpos.copy(), self.data.mocap_pos.copy(),
+                    self.data.mocap_quat.copy(), camera)
+        frames = session["frames"]
+        try:
+            frames.put_nowait(snapshot)
+        except queue.Full:
+            try:
+                frames.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                frames.put_nowait(snapshot)
+            except queue.Full:
+                pass
+
+    def _record_worker(self, session):
+        # All OpenGL objects live exclusively on this worker thread.
+        # FFmpeg runs in a separate process; pipe backpressure affects only
+        # this worker, not the simulation. The one-slot queue drops stale states.
+        renderer = proc = None
+        temp = self._record_path.with_suffix(".partial.mp4")
+        try:
+            model = self._record_model
+            model.vis.global_.offwidth = max(self._record_width, model.vis.global_.offwidth)
+            model.vis.global_.offheight = max(self._record_height, model.vis.global_.offheight)
+            model.vis.quality.offsamples = self._record_msaa
+            data = mujoco.MjData(model)
+            renderer = mujoco.Renderer(model, height=self._record_height, width=self._record_width)
+            camera = mujoco.MjvCamera()
+            camera.lookat[:] = [0.0, 0.15, 0.8]
+            camera.distance, camera.azimuth, camera.elevation = 1.0, 90, -30
+            self._record_path.parent.mkdir(parents=True, exist_ok=True)
+            proc = subprocess.Popen([
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "rawvideo", "-pixel_format", "rgb24", "-video_size",
+                f"{self._record_width}x{self._record_height}", "-framerate",
+                str(self._record_fps), "-i", "pipe:0", "-an", "-c:v", "libx264",
+                "-preset", "ultrafast", "-crf", "18", "-threads", "2",
+                "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(temp),
+            ], stdin=subprocess.PIPE)
+            session["start"] = time.monotonic()
+            session["ready"].set()
+            count = 0
+            previous = None
+            while not session["stop"].is_set() or not session["frames"].empty():
+                try:
+                    stamp, qpos, mocap_pos, mocap_quat, view = session["frames"].get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                data.qpos[:] = qpos
+                data.mocap_pos[:] = mocap_pos
+                data.mocap_quat[:] = mocap_quat
+                # Visual transforms only; no contact solver or physics step.
+                mujoco.mj_kinematics(model, data)
+                mujoco.mj_comPos(model, data)
+                mujoco.mj_camlight(model, data)
+                if view is not None:
+                    (camera.type, camera.fixedcamid, camera.trackbodyid, lookat,
+                     camera.distance, camera.azimuth, camera.elevation, ortho) = view
+                    camera.lookat[:] = lookat
+                    if ortho is not None and hasattr(camera, "orthographic"):
+                        camera.orthographic = ortho
+                renderer.update_scene(data, camera=camera)
+                frame = renderer.render().tobytes()
+                target = max(count, int((stamp - session["start"]) * self._record_fps))
+                # Repeat the previous frame for missed slots to preserve wall-clock duration.
+                while count < target:
+                    proc.stdin.write(previous if previous is not None else frame)
+                    count += 1
+                proc.stdin.write(frame)
+                count += 1
+                previous = frame
+            if previous is None:
+                raise RuntimeError("No recording frames captured")
+            target = round((session["end"] - session["start"]) * self._record_fps)
+            while count < target:
+                proc.stdin.write(previous)
+                count += 1
+            proc.stdin.close()
+            if proc.wait(timeout=15) != 0:
+                raise RuntimeError("FFmpeg encoding failed")
+            os.replace(temp, self._record_path)
+        except Exception as exc:
+            session["error"] = str(exc)
+            session["stop"].set()
+            self.get_logger().error(f"Recording worker: {exc}")
+        finally:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            if proc is not None and proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            if renderer is not None:
+                renderer.close()
+            session["ready"].set()
+
     def _simulation_loop(self):
+        self._simulation_loop_impl()
+
+    def _simulation_loop_impl(self):
         dt = float(self.model.opt.timestep)
         publish_period = 1.0 / 100.0
         viewer_period = 1.0 / 60.0
@@ -1999,6 +2587,7 @@ class MujocoMoveItBridge(Node):
                 self._auto_hex_tip_attach()
                 self._auto_part_32_33_attach()
                 self._auto_push_contact()
+                self._auto_part2_attach()
 
                 now = time.monotonic()
 
@@ -2009,6 +2598,8 @@ class MujocoMoveItBridge(Node):
                 if self.viewer is not None and self.viewer.is_running() and now - last_viewer >= viewer_period:
                     self.viewer.sync()
                     last_viewer = now
+
+                self._record_tick()
 
             elapsed = time.monotonic() - tic
             desired = dt / max(self.realtime_factor, 1e-6)
@@ -2149,7 +2740,7 @@ class MujocoMoveItBridge(Node):
             ts = np.array(
                 [self._duration_sec(p.time_from_start) for p in points],
                 dtype=float
-            ) * self.trajectory_time_scale
+            ) * (self.trajectory_time_scale / self.global_speed_multiplier)
 
             with self.lock:
                 q_start = self.data.qpos[self.arm_qadr].copy()
@@ -2167,7 +2758,7 @@ class MujocoMoveItBridge(Node):
             segment_idx = 0
             last_feedback = 0.0
 
-            nominal_duration = ts[-1] / max(self.trajectory_time_scale, 1e-9)
+            nominal_duration = ts[-1] / max(self.trajectory_time_scale / self.global_speed_multiplier, 1e-9)
             self.get_logger().info(
                 f"Executing trajectory: {len(points)} points, "
                 f"MoveIt duration={nominal_duration:.3f}s, actual duration={ts[-1]:.3f}s"
@@ -2195,8 +2786,8 @@ class MujocoMoveItBridge(Node):
                 q0, q1 = qs[segment_idx], qs[segment_idx + 1]
 
                 # Original MoveIt velocities must be scaled with the stretched time axis.
-                v0 = vs[segment_idx] / self.trajectory_time_scale
-                v1 = vs[segment_idx + 1] / self.trajectory_time_scale
+                v0 = vs[segment_idx] / (self.trajectory_time_scale / self.global_speed_multiplier)
+                v1 = vs[segment_idx + 1] / (self.trajectory_time_scale / self.global_speed_multiplier)
 
                 # Cubic Hermite position
                 h00 = 2.0 * u**3 - 3.0 * u**2 + 1.0
@@ -2271,7 +2862,7 @@ class MujocoMoveItBridge(Node):
     def _p2_hand_rotation(self):
         return self.data.xmat[self.hand].reshape(3, 3).copy()
 
-    def _p2_solve_ik(self, target_pos, target_R, seed):
+    def _p2_solve_ik(self, target_pos, target_R, seed, pos_tol=0.0001, rot_tol=0.012, exact_endpoint=False):
         """Solve Panda2 fingertip-center IK without changing the live robot state."""
         with self.lock:
             live_q = self.data.qpos[self.arm_qadr].copy()
@@ -2294,6 +2885,9 @@ class MujocoMoveItBridge(Node):
                     R = self._p2_hand_rotation()
                     er = self._rotation_error(R, target_R)
 
+                    if exact_endpoint and np.linalg.norm(pe) < pos_tol and np.linalg.norm(er) < rot_tol:
+                        return q.copy()
+
                     mujoco.mj_jacBody(self.model, self.data, jp1, jr1, self.left_body)
                     mujoco.mj_jacBody(self.model, self.data, jp2, jr2, self.right_body)
                     Jp = 0.5 * (jp1[:, self.arm_vadr] + jp2[:, self.arm_vadr])
@@ -2315,7 +2909,7 @@ class MujocoMoveItBridge(Node):
                         if self.model.jnt_limited[jid]:
                             q[i] = np.clip(q[i], *self.model.jnt_range[jid])
 
-                    if np.linalg.norm(pe) < 0.0001 and np.linalg.norm(er) < 0.012:
+                    if not exact_endpoint and np.linalg.norm(pe) < pos_tol and np.linalg.norm(er) < rot_tol:
                         return q.copy()
                 raise RuntimeError(
                     f"Panda2 IK failed: pos_err={np.linalg.norm(pe):.5f}, "
@@ -2326,7 +2920,7 @@ class MujocoMoveItBridge(Node):
                 self.data.qvel[self.arm_vadr] = live_v
                 mujoco.mj_forward(self.model, self.data)
 
-    def _p2_plan_to_pose_cb(self, request, response):
+    def _p2_plan_to_pose_cb(self, request, response, precise_endpoint=False):
         """Plan Panda2 TCP to an absolute WORLD pose."""
         try:
             target = np.array([
@@ -2367,19 +2961,26 @@ class MujocoMoveItBridge(Node):
                 q = seed.copy()
                 for u in np.linspace(1.0 / steps, 1.0, steps):
                     p = (1.0 - u) * start_pos + u * target
-                    q = self._p2_solve_ik(p, Rt, q)
+                    if precise_endpoint and u == 1.0:
+                        q = self._p2_solve_ik(target, Rt, q, pos_tol=0.0001, exact_endpoint=True)
+                    else:
+                        q = self._p2_solve_ik(p, Rt, q)
                     qs.append(q.copy())
             else:
-                qgoal = self._p2_solve_ik(target, Rt, seed)
+                if precise_endpoint:
+                    qgoal = self._p2_solve_ik(target, Rt, seed, pos_tol=0.0001, exact_endpoint=True)
+                else:
+                    qgoal = self._p2_solve_ik(target, Rt, seed)
                 steps = 50
                 qs = [
                     (1.0 - u) * seed + u * qgoal
                     for u in np.linspace(0.0, 1.0, steps + 1)
                 ]
 
-            self.p2_plan_queue.append(self._p1_make_traj(qs, 1.5))
+            duration = self._scaled_pose_duration(request, 1.5)
+            self.p2_plan_queue.append(self._p1_make_traj(qs, duration))
             response.success = True
-            response.message = f"Panda2 plan queued ({len(qs)} points)"
+            response.message = f"Panda2 plan queued ({len(qs)} points, {duration:.3f} s)"
             self.get_logger().info(response.message)
         except Exception as e:
             self.p2_plan_queue.clear()
@@ -2417,7 +3018,7 @@ class MujocoMoveItBridge(Node):
 
             start = time.monotonic()
             seg = 0
-            ts = np.array([p[1] for p in plan], dtype=float)
+            ts = np.array([p[1] for p in plan], dtype=float) / self.global_speed_multiplier
             qs = [p[0] for p in plan]
 
             push_interrupted = False
@@ -2521,7 +3122,7 @@ class MujocoMoveItBridge(Node):
                 self.trajectory_active = True
             start_wall = time.monotonic()
             seg = 0
-            ts = np.array([p[1] for p in plan], dtype=float)
+            ts = np.array([p[1] for p in plan], dtype=float) / self.global_speed_multiplier
             qs = [p[0] for p in plan]
 
             while True:
@@ -2572,7 +3173,7 @@ class MujocoMoveItBridge(Node):
             np.cross(R[:, 2], Rt[:, 2])
         )
 
-    def _p1_solve_ik(self, target_pos, target_R, seed):
+    def _p1_solve_ik(self, target_pos, target_R, seed, pos_tol=0.002, rot_tol=0.012, exact_endpoint=False):
         # Work on the bridge's already-compiled model, but restore the live
         # Panda1 state after each solve so planning itself never moves the robot.
         with self.lock:
@@ -2596,6 +3197,9 @@ class MujocoMoveItBridge(Node):
                     R = self.data.xmat[self.p1_hand].reshape(3, 3).copy()
                     er = self._rotation_error(R, target_R)
 
+                    if exact_endpoint and np.linalg.norm(pe) < pos_tol and np.linalg.norm(er) < rot_tol:
+                        return q.copy()
+
                     mujoco.mj_jacBody(self.model, self.data, jp1, jr1, self.p1_left_body)
                     mujoco.mj_jacBody(self.model, self.data, jp2, jr2, self.p1_right_body)
                     Jp = 0.5 * (jp1[:, self.p1_arm_vadr] + jp2[:, self.p1_arm_vadr])
@@ -2615,7 +3219,7 @@ class MujocoMoveItBridge(Node):
                         if self.model.jnt_limited[jid]:
                             q[i] = np.clip(q[i], *self.model.jnt_range[jid])
 
-                    if np.linalg.norm(pe) < 0.0020 and np.linalg.norm(er) < 0.012:
+                    if not exact_endpoint and np.linalg.norm(pe) < pos_tol and np.linalg.norm(er) < rot_tol:
                         return q.copy()
                 raise RuntimeError(
                     f"Panda1 IK failed: pos_err={np.linalg.norm(pe):.5f}, "
@@ -2705,6 +3309,19 @@ class MujocoMoveItBridge(Node):
             self.get_logger().error(f"{arm} orbit planning failed: {e}")
         return response
 
+    @staticmethod
+    def _scaled_pose_duration(request, nominal_duration):
+        velocity = float(request.velocity_scale)
+        acceleration = float(request.acceleration_scale)
+        # Zero is the legacy/default request value: retain nominal timing.
+        if not np.isfinite(velocity) or not np.isfinite(acceleration):
+            raise ValueError("Trajectory scales must be finite")
+        if not 0.0 <= velocity <= 1.0 or not 0.0 <= acceleration <= 1.0:
+            raise ValueError("Trajectory scales must be within [0, 1]")
+        velocity = velocity or 1.0
+        acceleration = acceleration or 1.0
+        return float(nominal_duration) * max(1.0 / velocity, 1.0 / np.sqrt(acceleration))
+
     def _p1_make_traj(self, qs, duration):
         traj = []
         n = max(len(qs) - 1, 1)
@@ -2712,7 +3329,7 @@ class MujocoMoveItBridge(Node):
             traj.append((np.asarray(q, dtype=float).copy(), float(duration) * i / n))
         return traj
 
-    def _p1_plan_to_pose_cb(self, request, response):
+    def _p1_plan_to_pose_cb(self, request, response, precise_endpoint=False):
         try:
             target = np.array([
                 request.target.pose.position.x,
@@ -2754,18 +3371,24 @@ class MujocoMoveItBridge(Node):
                 q = seed.copy()
                 for u in np.linspace(1.0/steps, 1.0, steps):
                     p = (1.0-u)*start_pos + u*target
-                    q = self._p1_solve_ik(p, Rt, q)
+                    if precise_endpoint and u == 1.0:
+                        q = self._p1_solve_ik(target, Rt, q, pos_tol=0.0001, exact_endpoint=True)
+                    else:
+                        q = self._p1_solve_ik(p, Rt, q)
                     qs.append(q.copy())
             else:
-                qgoal = self._p1_solve_ik(target, Rt, seed)
+                if precise_endpoint:
+                    qgoal = self._p1_solve_ik(target, Rt, seed, pos_tol=0.0001, exact_endpoint=True)
+                else:
+                    qgoal = self._p1_solve_ik(target, Rt, seed)
                 # Smooth joint-space interpolation for the pre-handover leg.
                 steps = 50
                 qs = [(1.0-u)*seed + u*qgoal for u in np.linspace(0.0, 1.0, steps+1)]
 
-            duration = 2.5
+            duration = self._scaled_pose_duration(request, 2.5)
             self.p1_plan_queue.append(self._p1_make_traj(qs, duration))
             response.success = True
-            response.message = f"Panda1 plan queued ({len(qs)} points)"
+            response.message = f"Panda1 plan queued ({len(qs)} points, {duration:.3f} s)"
             self.get_logger().info(response.message)
         except Exception as e:
             self.p1_plan_queue.clear()
@@ -2799,7 +3422,7 @@ class MujocoMoveItBridge(Node):
                 self.p1_trajectory_active = True
             start = time.monotonic()
             seg = 0
-            ts = np.array([p[1] for p in plan], dtype=float)
+            ts = np.array([p[1] for p in plan], dtype=float) / self.global_speed_multiplier
             qs = [p[0] for p in plan]
             push_interrupted = False
             while True:
@@ -2872,7 +3495,7 @@ class MujocoMoveItBridge(Node):
             names = list(traj.joint_names)
             points = traj.points
             qs = [self._p1_reorder(names, p.positions) for p in points]
-            ts = np.array([self._duration_sec(p.time_from_start) for p in points], dtype=float)
+            ts = np.array([self._duration_sec(p.time_from_start) for p in points], dtype=float) / self.global_speed_multiplier
             if len(ts) == 1:
                 ts[0] = max(ts[0], 0.01)
             with self.lock:
@@ -3118,6 +3741,24 @@ class MujocoMoveItBridge(Node):
 
         return GoalResponse.ACCEPT
 
+    def _prepare_part35_carry(self, parent):
+        objects = {o["name"]: o for o in self.pick_objects}
+        links = {}
+        R = self.data.xmat[parent["body"]].reshape(3, 3).copy()
+        pos = self.data.xpos[parent["body"]].copy()
+        for name in ("part_3_6", "part_3_7"):
+            child = objects.get(name)
+            if child is None:
+                return None, f"missing freejoint {name}"
+            if (self._object_owner(child) is not None or self._is_attachment_child(child)
+                    or any(o is child for o in self.push_object.values())
+                    or child is self.screw_selected_object):
+                return None, f"{name} already has a motion driver"
+            links[name] = (child, parent,
+                           R.T @ (self.data.xpos[child["body"]] - pos),
+                           R.T @ self.data.xmat[child["body"]].reshape(3, 3))
+        return links, None
+
     def _release_current_object(self, robot=None):
         """Release only the specified arm's object, preserving the other arm."""
         if robot is None:
@@ -3126,6 +3767,15 @@ class MujocoMoveItBridge(Node):
         if grasp is None:
             return None
         obj = grasp["object"]
+        if obj["name"] == "part_3_5" and self.part35_carry_links:
+            self._update_pick_objects()
+            for child, _, _, _ in self.part35_carry_links.values():
+                q, v = child["qpos"], child["qvel"]
+                child["last_pos"] = self.data.qpos[q:q+3].copy()
+                child["quat"] = self.data.qpos[q+3:q+7].copy()
+                self.data.qvel[v:v+6] = 0.0
+            self.part35_carry_links.clear()
+            self.get_logger().info("PART35 CARRY DETACH: part_3_6, part_3_7")
         qpos = obj["qpos"]
         obj["last_pos"] = self.data.qpos[qpos:qpos + 3].copy()
         obj["quat"] = self.data.qpos[qpos + 3:qpos + 7].copy()
@@ -3136,6 +3786,8 @@ class MujocoMoveItBridge(Node):
     def _establish_nearest_grasp(self, robot="panda2"):
         """Grasp an overlapping free object, or transfer an overlapping held one."""
         existing = self.arm_grasps[robot]
+        if self.push_active[robot]:
+            return None, float("inf"), "ordinary grasp prohibited during push"
         if existing is not None:
             return existing["object"], 0.0, None
 
@@ -3149,12 +3801,15 @@ class MujocoMoveItBridge(Node):
                 f"nearest object '{obj['name']}' is {distance:.4f} m away "
                 f"(limit {self.grasp_max_distance:.4f} m)")
 
-        if obj["name"] in self.hex_tip_attachments:
-            return obj, distance, (
-                f"'{obj['name']}' is already attached to hex_key"
-            )
+        if (self._is_attachment_child(obj) and obj["name"] not in self.part2_links) or any(o is obj for o in self.push_object.values()):
+            return obj, distance, f"{obj['name']} already has an attachment driver"
         previous_owner = self._object_owner(obj)
         mujoco.mj_forward(self.model, self.data)
+        carry_links = None
+        if obj["name"] == "part_3_5" and not self.part35_carry_links:
+            carry_links, error = self._prepare_part35_carry(obj)
+            if error is not None:
+                return obj, distance, error
         hand_id, _, _ = self._grasp_hand_spec(robot)
         qpos = int(obj["qpos"])
         object_pos = self.data.qpos[qpos:qpos + 3].copy()
@@ -3172,6 +3827,9 @@ class MujocoMoveItBridge(Node):
         if previous_owner is not None and previous_owner != robot:
             self.arm_grasps[previous_owner] = None
         self.arm_grasps[robot] = grasp
+        if carry_links is not None:
+            self.part35_carry_links = carry_links
+            self.get_logger().info("PART35 CARRY ATTACH: part_3_6, part_3_7 -> part_3_5")
         self._sync_legacy_grasp_state()
         obj["last_pos"] = object_pos.copy()
         obj["quat"] = self.data.qpos[qpos + 3:qpos + 7].copy()
@@ -3299,7 +3957,13 @@ class MujocoMoveItBridge(Node):
         self.running = False
 
         if hasattr(self, "sim_thread"):
-            self.sim_thread.join(timeout=1.0)
+            self.sim_thread.join()
+
+        with self._record_guard:
+            try:
+                self._record_stop()
+            except Exception as exc:
+                self.get_logger().error(f"Recording shutdown: {exc}")
 
         if self.viewer is not None:
             self.viewer.close()

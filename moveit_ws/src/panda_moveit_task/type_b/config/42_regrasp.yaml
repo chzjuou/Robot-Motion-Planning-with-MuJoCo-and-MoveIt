@@ -1,0 +1,16 @@
+handover_task:
+  ros__parameters:
+    arm: "panda2"
+    handover_x: -0.065
+    handover_y: 0.027
+    handover_z: 0.85
+    approach_x: 0.0
+    approach_y: 0.0
+    approach_z: 1.0
+    approach_distance: 0.05
+    receiver_grasp_width: 0.036
+    giver_open_width: 0.08
+    giver_retreat_height: 0.1
+    x_rotation_deg: 60.0
+    velocity_scale: 1.0
+    acceleration_scale: 0.8

@@ -1,0 +1,14 @@
+move_task:
+  ros__parameters:
+    arm: "panda1"
+    move_x: -0.12
+    move_y: 0.245
+    move_z: 0.8
+    move_rx_deg: 0.0
+    move_ry_deg: 0.0
+    move_rz_deg: 0.0
+    planning_mode: "linear"
+    gripper_action: "none"
+    gripper_width: 0.02
+    velocity_scale: 1.0
+    acceleration_scale: 0.8

@@ -3,8 +3,6 @@ import json
 import math
 import os
 import time
-import xml.etree.ElementTree as ET
-from pathlib import Path
 
 import rclpy
 from rclpy.node import Node
@@ -16,21 +14,9 @@ from std_srvs.srv import Trigger
 from panda_moveit_planner.srv import PlanToPose
 
 
-def resolve_scene_xml():
-    """Locate the WRS scene in the repository, independent of the working directory."""
-    for parent in Path(__file__).resolve().parents:
-        candidate = parent / "mujoco_pj" / "wrs.xml"
-        if (parent / "moveit_ws").is_dir() and candidate.is_file():
-            return candidate.resolve()
-    raise FileNotFoundError(
-        "Cannot locate mujoco_pj/wrs.xml. Keep mujoco_pj and moveit_ws "
-        "in the same repository directory."
-    )
-
-
 class ScrewTask(Node):
     """
-    Pick the screwdriver from its pose in scene_xml, keep it grasped, execute
+    Pick the screwdriver using geometry from Bridge, keep it grasped, execute
     N screw operations, return the screwdriver to its original pose, release it,
     then return the robot to the pose at the beginning of this task.
 
@@ -50,13 +36,11 @@ class ScrewTask(Node):
     def __init__(self):
         super().__init__("screw_task")
 
-        # Retained for compatibility with existing YAML; the repository scene is used.
-        self.declare_parameter("scene_xml", "mujoco_pj/wrs.xml")
         # Select MoveIt service namespace: panda1 or panda2.
         self.declare_parameter("robot", "panda1")
         self.declare_parameter("screw_count", 1)
 
-        # Screwdriver pickup. XYZ comes from scene_xml, not YAML.
+        # Screwdriver pickup. Geometry comes from Bridge.
         self.declare_parameter("pickup_approach_distance", 0.06)
         self.declare_parameter("pickup_grasp_width", 0.025)
         self.declare_parameter("pickup_lift_distance", 0.06)
@@ -75,6 +59,7 @@ class ScrewTask(Node):
             self.declare_parameter(f"{p}_approach_direction", "-z")
             self.declare_parameter(f"{p}_shaft_speed", 4.0)
             self.declare_parameter(f"{p}_down_distance", 0.005)
+            self.declare_parameter(f"{p}_reverse_distance", 0.005)
 
         self.declare_parameter("velocity_scale", 0.25)
         self.declare_parameter("acceleration_scale", 0.20)
@@ -146,6 +131,8 @@ class ScrewTask(Node):
         )
 
         self.plan_client = self.create_client(PlanToPose, self.plan_service)
+        self.precise_endpoint_service = f"{self.robot_ns}/plan_to_precise_endpoint"
+        self.precise_endpoint_client = self.create_client(PlanToPose, self.precise_endpoint_service)
         self.execute_next_client = self.create_client(
             Trigger, self.execute_service
         )
@@ -155,6 +142,7 @@ class ScrewTask(Node):
         self.stop_client = self.create_client(
             Trigger, "/mujoco/wait_until_stopped"
         )
+        self.geometry_client = self.create_client(Trigger, "/mujoco/screwdriver_geometry")
         self.screw_start_client = self.create_client(
             Trigger, "/mujoco/screw_start"
         )
@@ -261,9 +249,11 @@ class ScrewTask(Node):
 
         required_services = (
             (self.plan_client, self.plan_service),
+            (self.precise_endpoint_client, self.precise_endpoint_service),
             (self.execute_next_client, self.execute_service),
             (self.clear_queue_client, self.clear_queue_service),
             (self.stop_client, "/mujoco/wait_until_stopped"),
+            (self.geometry_client, "/mujoco/screwdriver_geometry"),
             (self.screw_start_client, "/mujoco/screw_start"),
             (self.screw_stop_client, "/mujoco/screw_stop"),
         )
@@ -331,8 +321,8 @@ class ScrewTask(Node):
         wrapped = rf.result()
         if wrapped is None:
             raise RuntimeError("Gripper returned no result")
-        if require_grasp and not wrapped.result.reached_goal:
-            raise RuntimeError("Failed to grasp screwdriver")
+        if not wrapped.result.reached_goal:
+            raise RuntimeError("Failed to grasp screwdriver" if require_grasp else "Failed to open/release gripper")
 
     def load_or_create_sequence_reference(self, current_q):
         """
@@ -372,7 +362,7 @@ class ScrewTask(Node):
             f"Initial {self.robot} TCP: pos={pos}, q={q}"
         )
 
-    def queue_fingertip_pose(self, fingertip_pos, orientation, linear=False):
+    def queue_fingertip_pose(self, fingertip_pos, orientation, linear=False, precise_endpoint=False):
         """Queue an absolute WORLD TCP pose; bridge solves the selected robot IK."""
         req = PlanToPose.Request()
         req.target.header.frame_id = "world"
@@ -389,7 +379,8 @@ class ScrewTask(Node):
         req.velocity_scale = float(self.param("velocity_scale"))
         req.acceleration_scale = float(self.param("acceleration_scale"))
 
-        f = self.plan_client.call_async(req)
+        client = self.precise_endpoint_client if precise_endpoint else self.plan_client
+        f = client.call_async(req)
         rclpy.spin_until_future_complete(self, f)
         result = f.result()
         if result is None or not result.success:
@@ -410,53 +401,20 @@ class ScrewTask(Node):
             )
         self.wait_stopped()
 
-    def plan_and_execute(self, fingertip_pos, orientation, name, linear=False):
-        self.queue_fingertip_pose(fingertip_pos, orientation, linear=linear)
+    def plan_and_execute(self, fingertip_pos, orientation, name, linear=False, precise_endpoint=False):
+        self.queue_fingertip_pose(fingertip_pos, orientation, linear=linear, precise_endpoint=precise_endpoint)
         self.execute_next_plan(name)
 
-    def parse_screwdriver_from_xml(self):
-        path = resolve_scene_xml()
-        self.get_logger().info(f"Using repository scene XML: {path}")
-
-        root = ET.parse(path).getroot()
-        body = root.find(".//body[@name='screwdriver']")
-        if body is None:
-            raise RuntimeError("scene_xml has no body named 'screwdriver'")
-
-        pos = [float(v) for v in body.get("pos", "0 0 0").split()]
-        if len(pos) != 3:
-            raise RuntimeError("screwdriver pos must have 3 values")
-
-        if body.get("quat") is not None:
-            # MuJoCo XML quat is w x y z; internal ROS quaternion is x y z w.
-            w, x, y, z = [float(v) for v in body.get("quat").split()]
-            q = self.normalize_quat([x, y, z, w])
-        else:
-            e = [float(v) for v in body.get("euler", "0 0 0").split()]
-            q = self.euler_xyz_deg_to_quat(e[0], e[1], e[2])
-
-        tip = body.find(".//site[@name='screwdriver_tip']")
-        if tip is None:
-            raise RuntimeError("scene_xml has no site named 'screwdriver_tip'")
-
-        # Accumulate body/site translations from screwdriver body to tip.
-        # Current WRS screwdriver hierarchy has no intermediate rotations.
-        tip_local = [0.0, 0.0, 0.0]
-        shaft = body.find(".//body[@name='screwdriver_shaft']")
-        if shaft is not None:
-            sp = [float(v) for v in shaft.get("pos", "0 0 0").split()]
-            tip_local = [tip_local[j] + sp[j] for j in range(3)]
-        tp = [float(v) for v in tip.get("pos", "0 0 0").split()]
-        tip_local = [tip_local[j] + tp[j] for j in range(3)]
-
+    def read_screwdriver_geometry(self):
+        geometry = json.loads(self.trigger(self.geometry_client, "Get screwdriver geometry"))
+        pos = [float(v) for v in geometry["position"]]
+        q = [float(v) for v in geometry["quaternion_xyzw"]]
+        tip = [float(v) for v in geometry["tip_local"]]
+        if len(pos) != 3 or len(q) != 4 or len(tip) != 3 or not all(map(math.isfinite, pos + q + tip)):
+            raise RuntimeError("Invalid screwdriver geometry from Bridge")
         self.screwdriver_initial_pos = pos
-        self.screwdriver_initial_q = q
-        self.screwdriver_tip_local = tip_local
-
-        self.get_logger().info(
-            f"Screwdriver from XML: origin={pos}, q={q}, "
-            f"tip_local={tip_local}"
-        )
+        self.screwdriver_initial_q = self.normalize_quat(q)
+        self.screwdriver_tip_local = tip
 
     def screw_params(self, i):
         p = f"screw_{i}"
@@ -477,6 +435,7 @@ class ScrewTask(Node):
                 self.param(f"{p}_approach_direction")
             ),
             "shaft_speed": float(self.param(f"{p}_shaft_speed")),
+            "reverse_distance": float(self.param(f"{p}_reverse_distance")),
             "down_distance": abs(
                 float(self.param(f"{p}_down_distance"))
             ),
@@ -503,7 +462,7 @@ class ScrewTask(Node):
         ]
 
     def send_screw_config(
-        self, direction, shaft_speed, down_distance, target_tip
+        self, direction, shaft_speed, down_distance, target_tip, approach_distance, reverse_distance
     ):
         """
         Configure one screw operation.
@@ -518,6 +477,8 @@ class ScrewTask(Node):
             float(direction[0]), float(direction[1]), float(direction[2]),
             float(shaft_speed), float(down_distance),
             float(target_tip[0]), float(target_tip[1]), float(target_tip[2]),
+            float(self.param("velocity_scale")), float(self.param("acceleration_scale")),
+            float(approach_distance), float(reverse_distance),
         ]
         # Publish a few times so configuration is present before Trigger.
         for _ in range(3):
@@ -534,6 +495,7 @@ class ScrewTask(Node):
                 + ("no response" if result is None else result.message)
             )
         self.get_logger().info(result.message)
+        return result.message
 
     def run(self):
         self.wait_services()
@@ -543,7 +505,7 @@ class ScrewTask(Node):
             rclpy.spin_once(self, timeout_sec=0.05)
 
         self.save_initial_pose()
-        self.parse_screwdriver_from_xml()
+        self.read_screwdriver_geometry()
 
         count = int(self.param("screw_count"))
         if count < 1 or count > 32:
@@ -557,17 +519,11 @@ class ScrewTask(Node):
         pickup_d = abs(float(self.param("pickup_approach_distance")))
         pickup_approach = [pickup[0], pickup[1], pickup[2] + pickup_d]
 
-        # Preserve the relationship between the manually selected gripper TCP
-        # grasp point and the screwdriver XML body origin.  This lets us return
-        # the screwdriver to its original XML pose using the same grasp point.
         screwdriver_home = self.screwdriver_initial_pos
-        grasp_to_body_offset = [
-            screwdriver_home[j] - pickup[j] for j in range(3)
-        ]
 
         self.get_logger().info(
             f"Manual screwdriver grasp TCP XYZ={pickup}; "
-            f"XML screwdriver origin={screwdriver_home}"
+            f"Bridge screwdriver origin={screwdriver_home}"
         )
 
         self.get_logger().info("========== PICK SCREWDRIVER ==========")
@@ -576,7 +532,7 @@ class ScrewTask(Node):
             pickup_approach, q0, "Move above screwdriver", linear=False
         )
         self.plan_and_execute(
-            pickup, q0, "Approach screwdriver", linear=True
+            pickup, q0, "Approach screwdriver", linear=True, precise_endpoint=True
         )
         self.gripper_width(
             float(self.param("pickup_grasp_width")), require_grasp=True
@@ -642,15 +598,20 @@ class ScrewTask(Node):
                 cfg["shaft_speed"],
                 cfg["down_distance"],
                 tip,
+                cfg["approach_distance"],
+                cfg["reverse_distance"],
             )
-            self.trigger(self.screw_start_client, f"Screw {i} start")
-
-            # The selected screw follows actual screwdriver-tip progress.
-            self.plan_and_execute(
-                down_origin, hand_q,
-                f"Screw {i}: screw down", linear=True
-            )
-            self.trigger(self.screw_stop_client, f"Screw {i} stop")
+            mode = self.trigger(self.screw_start_client, f"Screw {i} start")
+            try:
+                if mode.startswith("DUAL_COUNTER_DONE:"):
+                    self.get_logger().info("Skip additional screwdriver advance: Bridge completed special screw motion")
+                else:
+                    self.plan_and_execute(
+                        down_origin, hand_q,
+                        f"Screw {i}: screw down", linear=True
+                    )
+            finally:
+                self.trigger(self.screw_stop_client, f"Screw {i} stop")
 
             # Every screw retreats to its own approach pose and keeps grasping.
             self.plan_and_execute(
@@ -673,11 +634,12 @@ class ScrewTask(Node):
             f"Screwdriver return placement distance = {return_d:.4f} m"
         )
         self.plan_and_execute(
-            return_approach, q0, "Return above screwdriver home", linear=False
+            return_approach, q0, "Return above screwdriver home", linear=False,
+            precise_endpoint=(return_d <= 1e-9)
         )
         if return_d > 1e-9:
             self.plan_and_execute(
-                pickup, q0, "Return screwdriver to manual grasp home", linear=True
+                pickup, q0, "Return screwdriver to manual grasp home", linear=True, precise_endpoint=True
             )
         self.gripper_width(0.08, require_grasp=False)
 
@@ -707,6 +669,7 @@ def main(args=None):
             node.clear_plan_queue()
         except Exception:
             pass
+        raise SystemExit(1) from e
     finally:
         node.destroy_node()
         rclpy.shutdown()

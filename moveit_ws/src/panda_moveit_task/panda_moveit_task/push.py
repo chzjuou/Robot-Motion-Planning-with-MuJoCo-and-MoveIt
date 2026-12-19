@@ -25,6 +25,7 @@ class PushTask(Node):
             'push_direction': '+x', 'push_distance': 0.05,
             'contact_search_max_distance': 0.15,
             'gripper_width': 0.04, 'retreat_distance': 0.03,
+            'retreat_after_push': True,
             'velocity_scale': 0.20, 'acceleration_scale': 0.20,
             'orientation_reference_file': os.environ.get(
                 'PANDA_TASK_ORIENTATION_REFERENCE', '/tmp/panda_task_initial_orientation.json'),
@@ -196,11 +197,13 @@ class PushTask(Node):
             if active:
                 self.call(self.push, SetBool.Request(data=False), 'release push latch')
                 active = False
-            if retreat > 1e-9:
+            if bool(self.p('retreat_after_push')) and retreat > 1e-9:
                 back = [final_pos[i] - axis[i] * retreat for i in range(3)]
                 self.queue(back, q, linear=True)
                 self.call(self.execute, Trigger.Request(), 'execute retreat')
                 self.call(self.stop, Trigger.Request(), 'retreat stopped')
+            else:
+                self.get_logger().info('Skip retreat: remain at push endpoint; push latch released')
             self.get_logger().info('PUSH TASK FINISHED')
         finally:
             if active:

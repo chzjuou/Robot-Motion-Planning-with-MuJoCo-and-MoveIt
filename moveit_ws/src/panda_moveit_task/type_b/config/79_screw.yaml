@@ -1,0 +1,19 @@
+screw_task:
+  ros__parameters:
+    robot: "panda2"
+    screw_count: 1
+    pickup_approach_distance: 0.05
+    pickup_grasp_width: 0.024
+    pickup_lift_distance: 0.05
+    return_place_distance: 0.05
+    screw_1_tip_x: -0.005
+    screw_1_tip_y: 0.064
+    screw_1_tip_z: 0.878
+    screw_1_rx_deg: 0.0
+    screw_1_approach_distance: 0.05
+    screw_1_approach_direction: "-y"
+    screw_1_reverse_distance: 0.0052
+    screw_1_shaft_speed: 4.0
+    screw_1_down_distance: 0.0003
+    velocity_scale: 1.0
+    acceleration_scale: 0.8

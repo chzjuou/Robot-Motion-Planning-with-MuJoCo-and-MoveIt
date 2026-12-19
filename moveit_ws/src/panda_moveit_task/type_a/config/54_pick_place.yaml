@@ -1,0 +1,23 @@
+pick_action_task:
+  ros__parameters:
+    arm: "panda1"
+    grasp_x: -0.22
+    grasp_y: 0.036
+    grasp_z: 0.802
+    grasp_rx_deg: 20.0
+    grasp_ry_deg: 0.0
+    approach_distance: 0.05
+    lift_height: 0.05
+    place_x: -0.0049
+    place_y: 0.0275
+    place_z: 0.8866
+    place_rx_deg: 20.0
+    place_ry_deg: 0.0
+    place_direction: "+y"
+    place_distance: 0.05
+    retreat_distance: 0.05
+    grasp_width: 0.011
+    gripper_open_width: 0.08
+    open_and_lift_after_place: false
+    velocity_scale: 1.0
+    acceleration_scale: 0.8
