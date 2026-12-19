@@ -7,7 +7,7 @@ This repository provides two complete robotic assembly sequences for the WRS par
 Both sequences install the drive pulley first. The difference is the assembly order of the tension pulley and the driven pulley.
 
 | Assembly sequence | First pulley | Second pulley | Third pulley | Total motion steps |
-|---|---|---|---|---:|
+|:---:|:---:|:---:|:---:|:---:|
 | `Type A` | Drive pulley (駆動プーリ) | Tension pulley (テンションプーリ) | Driven pulley (従動プーリ) | 85 (0–84) |
 | `Type B` | Drive pulley (駆動プーリ) | Driven pulley (従動プーリ) | Tension pulley (テンションプーリ) | 81 (0–80) |
 
